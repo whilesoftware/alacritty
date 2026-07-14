@@ -27,6 +27,18 @@ impl Default for Colors {
     }
 }
 
+impl Colors {
+    pub fn snapshot(&self) -> Vec<Option<Rgb>> {
+        self.0.to_vec()
+    }
+
+    pub fn from_snapshot(colors: Vec<Option<Rgb>>) -> Result<Self, &'static str> {
+        let colors: [Option<Rgb>; COUNT] =
+            colors.try_into().map_err(|_| "terminal color snapshot has the wrong length")?;
+        Ok(Self(colors))
+    }
+}
+
 impl Index<usize> for Colors {
     type Output = Option<Rgb>;
 

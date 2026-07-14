@@ -14,16 +14,16 @@ use log::{debug, trace};
 use unicode_width::UnicodeWidthChar;
 
 use crate::event::{Event, EventListener};
-use crate::grid::{Dimensions, Grid, GridIterator, Scroll};
+use crate::grid::{Dimensions, Grid, GridIterator, GridSnapshot, Scroll};
 use crate::index::{self, Boundary, Column, Direction, Line, Point, Side};
 use crate::selection::{Selection, SelectionRange, SelectionType};
 use crate::term::cell::{Cell, Flags, LineLength};
 use crate::term::color::Colors;
 use crate::vi_mode::{ViModeCursor, ViMotion};
 use crate::vte::ansi::{
-    self, cursor_icon::CursorIcon, Attr, CharsetIndex, Color, CursorShape, CursorStyle, Handler,
-    Hyperlink, KeyboardModes, KeyboardModesApplyBehavior, NamedColor, NamedMode, NamedPrivateMode,
-    PrivateMode, Rgb, StandardCharset,
+    self, Attr, CharsetIndex, Color, CursorShape, CursorStyle, Handler, Hyperlink, KeyboardModes,
+    KeyboardModesApplyBehavior, NamedColor, NamedMode, NamedPrivateMode, PrivateMode, Rgb,
+    StandardCharset, cursor_icon::CursorIcon,
 };
 
 pub mod cell;
@@ -344,6 +344,24 @@ pub struct Term<T> {
     config: Config,
 }
 
+/// Complete semantic terminal state, normalized into primary and alternate grids.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TermSnapshot {
+    pub primary_grid: GridSnapshot<Cell>,
+    pub alternate_grid: GridSnapshot<Cell>,
+    pub active_charset: CharsetIndex,
+    pub tabs: Vec<bool>,
+    pub mode: TermMode,
+    pub scroll_region: Range<Line>,
+    pub colors: Vec<Option<Rgb>>,
+    pub cursor_style: Option<CursorStyle>,
+    pub title: Option<String>,
+    pub title_stack: Vec<Option<String>>,
+    pub primary_keyboard_mode_stack: Vec<KeyboardModes>,
+    pub alternate_keyboard_mode_stack: Vec<KeyboardModes>,
+    pub config: Config,
+}
+
 /// Configuration options for the [`Term`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -457,6 +475,98 @@ impl<T> Term<T> {
             title: Default::default(),
             mode: Default::default(),
         }
+    }
+
+    /// Capture all terminal state that can affect future PTY interpretation.
+    pub fn snapshot(&self) -> TermSnapshot {
+        let alternate_active = self.mode.contains(TermMode::ALT_SCREEN);
+        let (primary_grid, alternate_grid) = if alternate_active {
+            (self.inactive_grid.snapshot(), self.grid.snapshot())
+        } else {
+            (self.grid.snapshot(), self.inactive_grid.snapshot())
+        };
+        let (primary_keyboard_mode_stack, alternate_keyboard_mode_stack) = if alternate_active {
+            (self.inactive_keyboard_mode_stack.clone(), self.keyboard_mode_stack.clone())
+        } else {
+            (self.keyboard_mode_stack.clone(), self.inactive_keyboard_mode_stack.clone())
+        };
+
+        TermSnapshot {
+            primary_grid,
+            alternate_grid,
+            active_charset: self.active_charset,
+            tabs: self.tabs.tabs.clone(),
+            mode: self.mode,
+            scroll_region: self.scroll_region.clone(),
+            colors: self.colors.snapshot(),
+            cursor_style: self.cursor_style,
+            title: self.title.clone(),
+            title_stack: self.title_stack.clone(),
+            primary_keyboard_mode_stack,
+            alternate_keyboard_mode_stack,
+            config: self.config.clone(),
+        }
+    }
+
+    /// Restore a complete terminal snapshot while preserving the local event sink.
+    pub fn restore_snapshot(&mut self, snapshot: TermSnapshot) -> Result<(), &'static str> {
+        if snapshot.primary_grid.columns != snapshot.alternate_grid.columns
+            || snapshot.primary_grid.screen_lines != snapshot.alternate_grid.screen_lines
+        {
+            return Err("primary and alternate grid dimensions differ");
+        }
+        if snapshot.tabs.len() != snapshot.primary_grid.columns {
+            return Err("tab-stop count does not match terminal columns");
+        }
+        if snapshot.scroll_region.start < 0
+            || snapshot.scroll_region.end > snapshot.primary_grid.screen_lines as i32
+            || snapshot.scroll_region.start >= snapshot.scroll_region.end
+        {
+            return Err("terminal scroll region is outside the viewport");
+        }
+        if snapshot.title_stack.len() > TITLE_STACK_MAX_DEPTH {
+            return Err("terminal title stack exceeds its limit");
+        }
+        if snapshot.primary_keyboard_mode_stack.len() > KEYBOARD_MODE_STACK_MAX_DEPTH
+            || snapshot.alternate_keyboard_mode_stack.len() > KEYBOARD_MODE_STACK_MAX_DEPTH
+        {
+            return Err("terminal keyboard mode stack exceeds its limit");
+        }
+
+        let columns = snapshot.primary_grid.columns;
+        let screen_lines = snapshot.primary_grid.screen_lines;
+        let primary_grid = Grid::from_snapshot(snapshot.primary_grid)?;
+        let alternate_grid = Grid::from_snapshot(snapshot.alternate_grid)?;
+        let colors = Colors::from_snapshot(snapshot.colors)?;
+        let alternate_active = snapshot.mode.contains(TermMode::ALT_SCREEN);
+        let (grid, inactive_grid) = if alternate_active {
+            (alternate_grid, primary_grid)
+        } else {
+            (primary_grid, alternate_grid)
+        };
+        let (keyboard_mode_stack, inactive_keyboard_mode_stack) = if alternate_active {
+            (snapshot.alternate_keyboard_mode_stack, snapshot.primary_keyboard_mode_stack)
+        } else {
+            (snapshot.primary_keyboard_mode_stack, snapshot.alternate_keyboard_mode_stack)
+        };
+
+        self.grid = grid;
+        self.inactive_grid = inactive_grid;
+        self.active_charset = snapshot.active_charset;
+        self.tabs = TabStops { tabs: snapshot.tabs };
+        self.mode = snapshot.mode;
+        self.scroll_region = snapshot.scroll_region;
+        self.colors = colors;
+        self.cursor_style = snapshot.cursor_style;
+        self.title = snapshot.title;
+        self.title_stack = snapshot.title_stack;
+        self.keyboard_mode_stack = keyboard_mode_stack;
+        self.inactive_keyboard_mode_stack = inactive_keyboard_mode_stack;
+        self.config = snapshot.config;
+        self.selection = None;
+        self.vi_mode_cursor = ViModeCursor::new(self.grid.cursor.point);
+        self.damage = TermDamageState::new(columns, screen_lines);
+        Ok(())
     }
 
     /// Collect the information about the changes in the lines, which
@@ -2497,12 +2607,7 @@ pub mod test {
         let lines: Vec<&str> = content.split('\n').collect();
         let num_cols = lines
             .iter()
-            .map(|line| {
-                line.chars()
-                    .filter(|c| *c != '\r')
-                    .map(|c| cell_width(c).unwrap())
-                    .sum()
-            })
+            .map(|line| line.chars().filter(|c| *c != '\r').map(|c| cell_width(c).unwrap()).sum())
             .max()
             .unwrap_or(0);
 
@@ -2549,6 +2654,35 @@ mod tests {
     use crate::term::cell::{Cell, Flags};
     use crate::term::test::TermSize;
     use crate::vte::ansi::{self, CharsetIndex, Handler, StandardCharset};
+
+    #[test]
+    fn terminal_snapshot_restores_both_grids_and_semantic_state() {
+        let size = TermSize::new(12, 4);
+        let config = Config { scrolling_history: 64, ..Config::default() };
+        let mut original = Term::new(config, &size, VoidListener);
+        let mut parser = ansi::Processor::<ansi::StdSyncHandler>::new();
+        parser.advance(
+            &mut original,
+            b"\x1b[31mone\r\ntwo\r\nthree\r\nfour\r\nfive\
+              \x1b7\x1b[?1h\x1b[?2004h\x1b[3g\x1bH\
+              \x1b]4;1;rgb:aa/bb/cc\x1b\\\x1b]0;subnote\x1b\\\
+              \x1b[?1049h\x1b[32mALT",
+        );
+
+        let snapshot = original.snapshot();
+        assert!(snapshot.mode.contains(TermMode::ALT_SCREEN));
+        assert!(!snapshot.primary_grid.rows.is_empty());
+
+        let mut restored = Term::new(Config::default(), &TermSize::new(2, 1), VoidListener);
+        restored.restore_snapshot(snapshot.clone()).unwrap();
+        assert_eq!(restored.snapshot(), snapshot);
+
+        let suffix = b"\x1b[?1049l\r\ntail";
+        let mut restored_parser = ansi::Processor::<ansi::StdSyncHandler>::new();
+        parser.advance(&mut original, suffix);
+        restored_parser.advance(&mut restored, suffix);
+        assert_eq!(restored.snapshot(), original.snapshot());
+    }
 
     /// Validate that emoji width uses the canonical Unicode width table.
     ///

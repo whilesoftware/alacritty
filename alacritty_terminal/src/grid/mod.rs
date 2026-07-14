@@ -55,6 +55,16 @@ pub struct Cursor<T> {
 #[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
 pub struct Charsets([StandardCharset; 4]);
 
+impl Charsets {
+    pub fn as_array(&self) -> [StandardCharset; 4] {
+        self.0
+    }
+
+    pub fn from_array(charsets: [StandardCharset; 4]) -> Self {
+        Self(charsets)
+    }
+}
+
 impl Index<CharsetIndex> for Charsets {
     type Output = StandardCharset;
 
@@ -135,6 +145,83 @@ pub struct Grid<T> {
 
     /// Maximum number of lines in history.
     max_scroll_limit: usize,
+}
+
+/// Canonical top-to-bottom snapshot of a terminal grid and its write cursors.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GridSnapshot<T> {
+    pub rows: Vec<Row<T>>,
+    pub columns: usize,
+    pub screen_lines: usize,
+    pub display_offset: usize,
+    pub max_scroll_limit: usize,
+    pub cursor: Cursor<T>,
+    pub saved_cursor: Cursor<T>,
+}
+
+impl<T: Clone> Grid<T> {
+    /// Capture all semantic grid state, including standard-buffer history.
+    pub fn snapshot(&self) -> GridSnapshot<T> {
+        let history_size = self.history_size();
+        let rows = (-(history_size as i32)..self.lines as i32)
+            .map(|line| self.raw[Line(line)].clone())
+            .collect();
+
+        GridSnapshot {
+            rows,
+            columns: self.columns,
+            screen_lines: self.lines,
+            display_offset: self.display_offset,
+            max_scroll_limit: self.max_scroll_limit,
+            cursor: self.cursor.clone(),
+            saved_cursor: self.saved_cursor.clone(),
+        }
+    }
+}
+
+impl<T: GridCell + Default + PartialEq + Clone> Grid<T> {
+    /// Restore a validated grid snapshot.
+    pub fn from_snapshot(snapshot: GridSnapshot<T>) -> Result<Self, &'static str> {
+        if snapshot.columns == 0 || snapshot.screen_lines == 0 {
+            return Err("grid dimensions must be non-zero");
+        }
+        if snapshot.rows.len() < snapshot.screen_lines {
+            return Err("grid snapshot has fewer rows than its viewport");
+        }
+        if snapshot.rows.iter().any(|row| row.len() != snapshot.columns) {
+            return Err("grid row width does not match its columns");
+        }
+
+        let history_size = snapshot.rows.len() - snapshot.screen_lines;
+        if history_size > snapshot.max_scroll_limit {
+            return Err("grid history exceeds its scrollback limit");
+        }
+        if snapshot.display_offset > history_size {
+            return Err("grid display offset exceeds available history");
+        }
+
+        let cursor_in_bounds = |cursor: &Cursor<T>| {
+            cursor.point.line >= 0
+                && cursor.point.line.0 < snapshot.screen_lines as i32
+                && cursor.point.column.0 < snapshot.columns
+        };
+        if !cursor_in_bounds(&snapshot.cursor) || !cursor_in_bounds(&snapshot.saved_cursor) {
+            return Err("grid cursor is outside the viewport");
+        }
+
+        let mut grid =
+            Grid::new(snapshot.screen_lines, snapshot.columns, snapshot.max_scroll_limit);
+        grid.increase_scroll_limit(history_size);
+        for (row, line) in
+            snapshot.rows.into_iter().zip(-(history_size as i32)..snapshot.screen_lines as i32)
+        {
+            grid.raw[Line(line)] = row;
+        }
+        grid.display_offset = snapshot.display_offset;
+        grid.cursor = snapshot.cursor;
+        grid.saved_cursor = snapshot.saved_cursor;
+        Ok(grid)
+    }
 }
 
 impl<T: GridCell + Default + PartialEq> Grid<T> {
